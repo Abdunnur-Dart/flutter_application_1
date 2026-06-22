@@ -1,0 +1,1309 @@
+
+================================================================================
+// Файл: lib/main.dart
+================================================================================
+
+// Файл: lib/main.dart
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'screens/cards_screen.dart';
+import 'screens/pin_lock_screen.dart';
+import 'services/settings_service.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  
+  // Блокируем ориентацию только в портретный режим (рекомендация для банковских приложений)
+  await SystemChrome.setPreferredOrientations([
+    DeviceOrientation.portraitUp,
+    DeviceOrientation.portraitDown,
+  ]);
+
+  runApp(const CardWalletApp());
+}
+
+class CardWalletApp extends StatefulWidget {
+  const CardWalletApp({super.key});
+
+  @override
+  State<CardWalletApp> createState() => _CardWalletAppState();
+}
+
+class _CardWalletAppState extends State<CardWalletApp> with WidgetsBindingObserver {
+  final SettingsService _settingsService = SettingsService();
+  bool _isLoaded = false;
+  bool _isLocked = false;
+  DateTime? _lastActivityTime;
+  static const Duration _lockTimeout = Duration(minutes: 5);
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initApp();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Отслеживание сворачивания приложения
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _lastActivityTime = DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      _checkLockTimeout();
+    }
+  }
+
+  void _checkLockTimeout() {
+    if (_lastActivityTime != null && 
+        _settingsService.settings.enablePasscode &&
+        _settingsService.settings.passcode.isNotEmpty) {
+      final timePassed = DateTime.now().difference(_lastActivityTime!);
+      if (timePassed > _lockTimeout) {
+        setState(() {
+          _isLocked = true;
+        });
+      }
+    }
+    _lastActivityTime = DateTime.now();
+  }
+
+  Future<void> _initApp() async {
+    await _settingsService.loadSettings();
+    setState(() {
+      _isLoaded = true;
+      _isLocked = _settingsService.settings.enablePasscode &&
+          _settingsService.settings.passcode.isNotEmpty;
+      _lastActivityTime = DateTime.now();
+    });
+  }
+
+  void _updateTheme(ThemeMode mode) {
+    setState(() {
+      _settingsService.updateTheme(mode);
+    });
+  }
+
+  void _unlockApp() {
+    setState(() {
+      _isLocked = false;
+      _lastActivityTime = DateTime.now();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_isLoaded) {
+      return const MaterialApp(
+        home: Scaffold(
+          body: Center(child: CircularProgressIndicator()),
+        ),
+      );
+    }
+
+    if (_isLocked) {
+      return PinLockScreen(onUnlock: _unlockApp);
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        _lastActivityTime = DateTime.now();
+      },
+      child: MaterialApp(
+        title: 'Card Wallet',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: Colors.blue,
+            brightness: Brightness.light,
+          ),
+        ),
+        darkTheme: ThemeData(
+          useMaterial3: true,
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: Colors.blue,
+            brightness: Brightness.dark,
+          ),
+        ),
+        themeMode: _settingsService.settings.themeMode,
+        home: CardsScreen(onThemeChanged: _updateTheme),
+      ),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/models/card_model.dart
+================================================================================
+
+import 'package:uuid/uuid.dart';
+
+class CardModel {
+  final String id;
+  final String cardNumber;
+  final String cardHolder;
+  final String expiryDate;
+  final String cardType;
+  final DateTime createdAt;
+
+  CardModel({
+    String? id,
+    required this.cardNumber,
+    required this.cardHolder,
+    required this.expiryDate,
+    required this.cardType,
+    DateTime? createdAt,
+  }) : id = id ?? const Uuid().v4(),
+       createdAt = createdAt ?? DateTime.now();
+
+  String get maskedNumber {
+    if (cardNumber.length < 4) return cardNumber;
+    final last4 = cardNumber.substring(cardNumber.length - 4);
+    return '**** **** **** $last4';
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'cardNumber': cardNumber,
+      'cardHolder': cardHolder,
+      'expiryDate': expiryDate,
+      'cardType': cardType,
+      'createdAt': createdAt.toIso8601String(),
+    };
+  }
+
+  factory CardModel.fromJson(Map<String, dynamic> json) {
+    return CardModel(
+      id: json['id'],
+      cardNumber: json['cardNumber'],
+      cardHolder: json['cardHolder'],
+      expiryDate: json['expiryDate'],
+      cardType: json['cardType'],
+      createdAt: DateTime.parse(json['createdAt']),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/screens/cards_screen.dart
+================================================================================
+
+// Файл: lib/screens/cards_screen.dart
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../models/card_model.dart';
+import '../widgets/card_item.dart';
+import '../widgets/add_card_dialog.dart';
+import '../services/settings_service.dart';
+import 'settings_screen.dart'; // <--- ОБЯЗАТЕЛЬНЫЙ ИМПОРТ
+
+class CardsScreen extends StatefulWidget {
+  final Function(ThemeMode) onThemeChanged;
+  const CardsScreen({super.key, required this.onThemeChanged});
+
+  @override
+  State<CardsScreen> createState() => _CardsScreenState();
+}
+
+class _CardsScreenState extends State<CardsScreen> {
+  final SettingsService _settingsService = SettingsService();
+  List<CardModel> _cards = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCards();
+  }
+
+  Future<void> _loadCards() async {
+    setState(() {
+      _cards = _settingsService.cards;
+    });
+  }
+
+  Future<void> _deleteCard(String id) async {
+    if (_settingsService.settings.confirmDelete) {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Удалить карту?'),
+          content: const Text('Это действие нельзя отменить'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Удалить', style: TextStyle(color: Colors.red))),
+          ],
+        ),
+      );
+      if (confirm != true) return;
+    }
+    await _settingsService.deleteCard(id);
+    _loadCards();
+  }
+
+  void _copyToClipboard(String text, String label) {
+    Clipboard.setData(ClipboardData(text: text));
+    if (_settingsService.settings.showCopyNotifications) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('$label скопирован'),
+          duration: const Duration(seconds: 1),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  void _showLegalDocuments() {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Правовая информация'),
+        content: const SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Приложение работает по принципу Local-First. Данные не передаются на серверы.'),
+            ],
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Закрыть'))],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('💳 Мои карты'),
+        centerTitle: true,
+        elevation: 0,
+        actions: [
+          // <--- КНОПКА НАСТРОЕК ДОБАВЛЕНА ЗДЕСЬ
+          IconButton(
+            icon: const Icon(Icons.settings),
+            tooltip: 'Настройки',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (ctx) => const SettingsScreen()),
+              ).then((_) => _loadCards());
+            },
+          ),
+          IconButton(
+            icon: const Icon(Icons.menu_book),
+            tooltip: 'Правовая информация',
+            onPressed: _showLegalDocuments,
+          ),
+        ],
+      ),
+      body: _cards.isEmpty
+          ? Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.credit_card, size: 80, color: Theme.of(context).colorScheme.primary.withOpacity(0.5)),
+                  const SizedBox(height: 16),
+                  Text('Нет добавленных карт', style: Theme.of(context).textTheme.titleLarge),
+                ],
+              ),
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(16),
+              itemCount: _cards.length,
+              itemBuilder: (context, index) {
+                final card = _cards[index];
+                return Dismissible(
+                  key: Key(card.id),
+                  direction: DismissDirection.endToStart,
+                  background: Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(color: Colors.red, borderRadius: BorderRadius.circular(16)),
+                    alignment: Alignment.centerRight,
+                    padding: const EdgeInsets.only(right: 24),
+                    child: const Icon(Icons.delete, color: Colors.white, size: 32),
+                  ),
+                  onDismissed: (_) => _deleteCard(card.id),
+                  child: CardItem(
+                    card: card,
+                    showFullNumber: !_settingsService.settings.autoHideNumbers,
+                    onCopyNumber: () => _copyToClipboard(card.cardNumber, 'Номер карты'),
+                    onCopyExpiry: () => _copyToClipboard(card.expiryDate, 'Срок действия'),
+                  ),
+                );
+              },
+            ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () async {
+          final result = await showDialog(context: context, builder: (ctx) => const AddCardDialog());
+          if (result == true) _loadCards();
+        },
+        icon: const Icon(Icons.add),
+        label: const Text('Добавить карту'),
+      ),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/screens/legal_documents_screen.dart
+================================================================================
+
+import 'package:flutter/material.dart';
+
+class LegalDocumentsScreen extends StatelessWidget {
+  final String documentType;
+
+  const LegalDocumentsScreen({
+    super.key,
+    required this.documentType,
+  });
+
+  String _getTitle() {
+    switch (documentType) {
+      case 'terms':
+        return 'Пользовательское соглашение';
+      case 'privacy':
+        return 'Политика конфиденциальности';
+      default:
+        return 'Документ';
+    }
+  }
+
+  String _getContent() {
+    switch (documentType) {
+      case 'terms':
+        return _getTermsOfService();
+      case 'privacy':
+        return _getPrivacyPolicy();
+      default:
+        return '';
+    }
+  }
+
+  String _getTermsOfService() {
+    return '''
+ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИЕ
+
+Дата вступления в силу: 18 июня 2026 г.
+
+1. ОБЩИЕ ПОЛОЖЕНИЯ
+
+1.1. Настоящее Пользовательское соглашение (далее – «Соглашение») регулирует отношения между разработчиком мобильного приложения Card Wallet (далее – «Разработчик») и пользователем приложения (далее – «Пользователь»).
+
+1.2. Установка и использование Приложения означает полное согласие Пользователя с условиями настоящего Соглашения.
+
+1.3. Разработчик оставляет за собой право изменять условия Соглашения. Изменения вступают в силу с момента публикации в Приложении.
+
+2. ПРЕДМЕТ СОГЛАШЕНИЯ
+
+2.1. Приложение Card Wallet предоставляет возможность локального хранения данных банковских карт на устройстве Пользователя.
+
+2.2. Приложение НЕ является платежной системой и НЕ осуществляет финансовые операции.
+
+2.3. Все данные хранятся исключительно на устройстве Пользователя и НЕ передаются на серверы Разработчика.
+
+2.4. Приложение НЕ требует регистрации или создания учетной записи.
+
+3. ФУНКЦИОНАЛ ПРИЛОЖЕНИЯ
+
+3.1. Приложение позволяет:
+- Добавлять данные банковских карт (номер, срок действия, CVV, имя владельца);
+- Просматривать сохраненные карты;
+- Копировать данные карт в буфер обмена устройства;
+- Удалять сохраненные карты;
+- Настраивать параметры безопасности.
+
+3.2. Приложение НЕ предоставляет:
+- Возможность проведения платежей;
+- Доступ к банковским счетам;
+- Финансовые услуги любого рода.
+
+4. ПРАВА И ОБЯЗАННОСТИ СТОРОН
+
+4.1. Пользователь имеет право:
+- Использовать функционал Приложения;
+- Добавлять, редактировать и удалять данные карт;
+- Настраивать параметры безопасности;
+- Прекратить использование Приложения в любое время.
+
+4.2. Пользователь обязуется:
+- Использовать Приложение только в законных целях;
+- Обеспечивать безопасность своего устройства;
+- Не передавать доступ к Приложению третьим лицам;
+- Самостоятельно контролировать актуальность данных карт.
+
+4.3. Разработчик обязуется:
+- Предоставлять работоспособное Приложение;
+- Выпускать обновления для устранения ошибок;
+- Соблюдать конфиденциальность данных.
+
+4.4. Разработчик имеет право:
+- Обновлять и модифицировать Приложение;
+- Прекращать поддержку старых версий;
+- Ограничивать доступ при нарушении условий Соглашения.
+
+5. ОТВЕТСТВЕННОСТЬ СТОРОН
+
+5.1. Разработчик НЕ несет ответственности за:
+- Утрату, кражу или несанкционированный доступ к данным вследствие утери или кражи устройства;
+- Финансовые потери Пользователя, связанные с использованием данных карт;
+- Работу сторонних приложений и сервисов;
+- Неправомерные действия третьих лиц.
+
+5.2. Пользователь самостоятельно несет полную ответственность за:
+- Безопасность своего устройства и данных;
+- Сохранность PIN-кодов, паролей и средств защиты устройства;
+- Актуальность и достоверность вводимых данных;
+- Любые финансовые операции, совершенные с использованием данных из Приложения.
+
+5.3. Приложение предоставляется «как есть» (as is). Разработчик не гарантирует бесперебойную работу Приложения.
+
+6. КОНФИДЕНЦИАЛЬНОСТЬ И БЕЗОПАСНОСТЬ ДАННЫХ
+
+6.1. Все данные хранятся ТОЛЬКО на устройстве Пользователя.
+
+6.2. Данные НЕ передаются на серверы Разработчика или третьих лиц.
+
+6.3. Пользователь обязан обеспечивать безопасность своего устройства (установка пароля/PIN, биометрической защиты).
+
+6.4. Подробная информация об обработке данных содержится в Политике конфиденциальности.
+
+7. ИНТЕЛЛЕКТУАЛЬНАЯ СОБСТВЕННОСТЬ
+
+7.1. Все права на Приложение принадлежат Разработчику.
+
+7.2. Запрещается копирование, модификация, распространение Приложения без согласия Разработчика.
+
+8. ПРЕКРАЩЕНИЕ ДОСТУПА
+
+8.1. Пользователь может прекратить использование Приложения путем его удаления с устройства.
+
+8.2. Разработчик может ограничить доступ при нарушении Пользователем условий Соглашения.
+
+9. ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ
+
+9.1. Настоящее Соглашение регулируется законодательством Российской Федерации.
+
+9.2. Все споры решаются путем переговоров. При недостижении соглашения - в суде по месту нахождения Разработчика.
+
+9.3. По всем вопросам: support@cardwallet.app
+''';
+  }
+
+  String _getPrivacyPolicy() {
+    return '''
+ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ
+
+Дата вступления в силу: 18 июня 2026 г.
+
+1. ОБЩИЕ ПОЛОЖЕНИЯ
+
+1.1. Настоящая Политика конфиденциальности определяет порядок обработки и защиты данных пользователей мобильного приложения Card Wallet (далее – «Приложение»).
+
+1.2. Разработчик Приложения обязуется обеспечивать конфиденциальность данных Пользователей.
+
+2. КАКИЕ ДАННЫЕ ХРАНЯТСЯ
+
+2.1. Локально на устройстве Пользователя хранятся:
+- Данные банковских карт (номер, срок действия, CVV, имя владельца);
+- Настройки Приложения (тема, язык, параметры безопасности);
+- Код-пароль (если включен).
+
+2.2. Мы НЕ собираем и НЕ храним:
+- Персональные данные на внешних серверах;
+- Геолокацию;
+- Контакты;
+- Фотографии и медиафайлы;
+- Данные об использовании других приложений;
+- IP-адреса;
+- Информацию об устройстве.
+
+3. ЦЕЛИ ОБРАБОТКИ ДАННЫХ
+
+3.1. Данные обрабатываются исключительно для:
+- Предоставления функционала хранения данных карт;
+- Работы функций Приложения;
+- Обеспечения безопасности данных.
+
+4. ХРАНЕНИЕ И ЗАЩИТА ДАННЫХ
+
+4.1. Все данные хранятся ТОЛЬКО на устройстве Пользователя.
+
+4.2. Данные НЕ передаются на серверы Разработчика или третьих лиц.
+
+4.3. Данные удаляются при:
+- Удалении Приложения с устройства;
+- Использовании функции «Очистить все данные»;
+- Сбросе настроек устройства.
+
+4.4. Меры защиты:
+- Локальное хранение данных;
+- Возможность установки код-пароля;
+- Маскирование номеров карт по умолчанию;
+- Шифрование данных на уровне операционной системы устройства.
+
+5. ПРАВА ПОЛЬЗОВАТЕЛЯ
+
+5.1. Пользователь имеет право:
+- Получать информацию о хранящихся данных;
+- Редактировать или удалять свои данные;
+- Отказаться от использования Приложения;
+- Запросить полную очистку данных через функцию в настройках.
+
+6. БЕЗОПАСНОСТЬ
+
+6.1. Пользователь обязан:
+- Устанавливать пароль/PIN на устройство;
+- Регулярно обновлять операционную систему;
+- Не передавать доступ к устройству третьим лицам;
+- Использовать функцию код-пароля Приложения при необходимости.
+
+6.2. Разработчик рекомендует:
+- Включать автоскрытие номеров карт;
+- Включать подтверждение удаления;
+- Регулярно проверять актуальность данных карт.
+
+7. ИЗМЕНЕНИЯ В ПОЛИТИКЕ
+
+7.1. Разработчик оставляет за собой право изменять настоящую Политику.
+
+7.2. Изменения вступают в силу с момента их публикации в Приложении.
+
+7.3. Продолжение использования Приложения после изменений означает согласие с новой редакцией.
+
+8. КОНТАКТНАЯ ИНФОРМАЦИЯ
+
+По вопросам конфиденциальности:
+Email: privacy@cardwallet.app
+''';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_getTitle()),
+        centerTitle: true,
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: SelectableText(
+          _getContent(),
+          style: TextStyle(
+            fontSize: 14,
+            height: 1.6,
+            color: Theme.of(context).colorScheme.onSurface,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/screens/pin_lock_screen.dart
+================================================================================
+
+import 'package:flutter/material.dart';
+import '../services/settings_service.dart';
+
+class PinLockScreen extends StatefulWidget {
+  final VoidCallback onUnlock;
+  const PinLockScreen({super.key, required this.onUnlock});
+
+  @override
+  State<PinLockScreen> createState() => _PinLockScreenState();
+}
+
+class _PinLockScreenState extends State<PinLockScreen> {
+  final _pinController = TextEditingController();
+  final _settingsService = SettingsService();
+  String _error = '';
+
+  void _checkPin() {
+    if (_pinController.text == _settingsService.settings.passcode) {
+      widget.onUnlock();
+    } else {
+      setState(() {
+        _error = 'Неверный код';
+        _pinController.clear();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24.0),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.lock_outline, size: 64, color: Colors.blue),
+              const SizedBox(height: 24),
+              const Text('Введите код доступа', style: TextStyle(fontSize: 20)),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _pinController,
+                obscureText: true,
+                keyboardType: TextInputType.number,
+                textAlign: TextAlign.center,
+                decoration: InputDecoration(
+                  errorText: _error.isEmpty ? null : _error,
+                  border: const OutlineInputBorder(),
+                  hintText: '****',
+                ),
+                onSubmitted: (_) => _checkPin(),
+              ),
+              const SizedBox(height: 24),
+              ElevatedButton(
+                onPressed: _checkPin,
+                child: const Text('Разблокировать'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/screens/settings_screen.dart
+================================================================================
+
+// Файл: lib/screens/settings_screen.dart
+import 'package:flutter/material.dart';
+import '../services/settings_service.dart';
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  final _settingsService = SettingsService();
+  final _pinController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    // Если код уже был установлен, показываем звездочки или оставляем пустым для нового ввода
+    if (_settingsService.settings.passcode.isNotEmpty) {
+      _pinController.text = _settingsService.settings.passcode;
+    }
+  }
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _savePasscode() async {
+    final pin = _pinController.text.trim();
+    
+    if (pin.length < 4) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Код должен содержать минимум 4 цифры')),
+      );
+      return;
+    }
+
+    // Сохраняем код и включаем защиту
+    await _settingsService.updatePasscode(pin);
+    await _settingsService.updateEnablePasscode(true);
+
+    if (mounted) {
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Код доступа успешно установлен!')),
+      );
+    }
+  }
+
+  Future<void> _disablePasscode() async {
+    await _settingsService.updateEnablePasscode(false);
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = _settingsService.settings;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Настройки безопасности')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          SwitchListTile(
+            title: const Text('Включить код доступа'),
+            subtitle: const Text('Требовать ввод PIN при запуске'),
+            value: settings.enablePasscode,
+            onChanged: (value) {
+              if (!value) {
+                _disablePasscode();
+              } else {
+                // Просто обновляем UI, чтобы показать поле ввода
+                setState(() {}); 
+              }
+            },
+          ),
+          
+          if (settings.enablePasscode) ...[
+            const Divider(),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Text('Придумайте PIN-код:', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: TextField(
+                controller: _pinController,
+                keyboardType: TextInputType.number,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'PIN-код',
+                  border: OutlineInputBorder(),
+                  hintText: 'Минимум 4 цифры',
+                  prefixIcon: Icon(Icons.lock_outline),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: ElevatedButton(
+                onPressed: _savePasscode,
+                style: ElevatedButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 50),
+                ),
+                child: const Text('Сохранить код'),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/services/settings_service.dart
+================================================================================
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'dart:convert';
+import '../models/card_model.dart';
+
+
+
+
+
+
+
+
+
+class AppSettings {
+
+
+
+  
+  ThemeMode themeMode;
+  bool autoHideNumbers;
+  bool confirmDelete;
+  bool showCopyNotifications;
+  bool enablePasscode;
+  String passcode;
+  String language;
+
+  AppSettings({
+    this.themeMode = ThemeMode.system,
+    this.autoHideNumbers = true,
+    this.confirmDelete = true,
+    this.showCopyNotifications = false,
+    this.enablePasscode = false,
+    this.passcode = '',
+    this.language = 'ru',
+  });
+
+  Map<String, dynamic> toJson() {
+    return {
+      'themeMode': themeMode.index,
+      'autoHideNumbers': autoHideNumbers,
+      'confirmDelete': confirmDelete,
+      'showCopyNotifications': showCopyNotifications,
+      'enablePasscode': enablePasscode,
+      'passcode': passcode,
+      'language': language,
+    };
+  }
+
+  factory AppSettings.fromJson(Map<String, dynamic> json) {
+    return AppSettings(
+      themeMode: ThemeMode.values[json['themeMode'] ?? 0],
+      autoHideNumbers: json['autoHideNumbers'] ?? true,
+      confirmDelete: json['confirmDelete'] ?? true,
+      showCopyNotifications: json['showCopyNotifications'] ?? false,
+      enablePasscode: json['enablePasscode'] ?? false,
+      passcode: json['passcode'] ?? '',
+      language: json['language'] ?? 'ru',
+    );
+  }
+}
+
+
+
+
+class SecurityUtils {
+  static String hashPin(String pin) {
+    final bytes = utf8.encode(pin);
+    final digest = sha256.convert(bytes);
+    return digest.toString();
+  }
+  
+  static bool verifyPin(String inputPin, String hashedPin) {
+    return hashPin(inputPin) == hashedPin;
+  }
+}
+
+
+class SettingsService {
+  static final SettingsService _instance = SettingsService._internal();
+  factory SettingsService() => _instance;
+  SettingsService._internal();
+
+  final _storage = const FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+  );
+
+  AppSettings _settings = AppSettings();
+  List<CardModel> _cards = [];
+
+  AppSettings get settings => _settings;
+  List<CardModel> get cards => _cards;
+
+  Future<void> loadSettings() async {
+    try {
+      final settingsJson = await _storage.read(key: 'app_settings');
+      if (settingsJson != null) {
+        _settings = AppSettings.fromJson(jsonDecode(settingsJson));
+      }
+      
+      final cardsJson = await _storage.read(key: 'user_cards');
+      if (cardsJson != null) {
+        final List<dynamic> decoded = jsonDecode(cardsJson);
+        _cards = decoded.map((e) => CardModel.fromJson(e)).toList();
+      }
+    } catch (e) {
+      print('Ошибка загрузки данных: $e');
+    }
+  }
+
+  Future<void> _saveSettings() async {
+    await _storage.write(key: 'app_settings', value: jsonEncode(_settings.toJson()));
+  }
+
+  Future<void> _saveCards() async {
+    final cardsList = _cards.map((c) => c.toJson()).toList();
+    await _storage.write(key: 'user_cards', value: jsonEncode(cardsList));
+  }
+
+  Future<void> updateTheme(ThemeMode theme) async {
+    _settings.themeMode = theme;
+    await _saveSettings();
+  }
+
+  Future<void> updateAutoHideNumbers(bool value) async {
+    _settings.autoHideNumbers = value;
+    await _saveSettings();
+  }
+
+  Future<void> updateConfirmDelete(bool value) async {
+    _settings.confirmDelete = value;
+    await _saveSettings();
+  }
+
+  Future<void> updateShowCopyNotifications(bool value) async {
+    _settings.showCopyNotifications = value;
+    await _saveSettings();
+  }
+
+  Future<void> updateEnablePasscode(bool value) async {
+    _settings.enablePasscode = value;
+    if (!value) _settings.passcode = '';
+    await _saveSettings();
+  }
+
+  Future<void> updatePasscode(String passcode) async {
+    _settings.passcode = passcode;
+    await _saveSettings();
+  }
+
+  Future<void> addCard(CardModel card) async {
+    _cards.add(card);
+    await _saveCards();
+  }
+
+  Future<void> deleteCard(String id) async {
+    _cards.removeWhere((card) => card.id == id);
+    await _saveCards();
+  }
+
+  Future<void> clearAllData() async {
+    _settings = AppSettings();
+    _cards = [];
+    await _storage.deleteAll();
+  }
+}
+
+================================================================================
+// Файл: lib/widgets/add_card_dialog.dart
+================================================================================
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../models/card_model.dart';
+import '../services/settings_service.dart';
+
+class AddCardDialog extends StatefulWidget {
+  const AddCardDialog({super.key});
+
+  @override
+  State<AddCardDialog> createState() => _AddCardDialogState();
+}
+
+class _AddCardDialogState extends State<AddCardDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _cardNumberController = TextEditingController();
+  final _cardHolderController = TextEditingController();
+  final _expiryController = TextEditingController();
+  String _selectedType = 'Visa';
+  final List<String> _cardTypes = ['Visa', 'MasterCard', 'Mir'];
+
+  void _formatCardNumber(String value) {
+    String digits = value.replaceAll(RegExp(r'\D'), '');
+    if (digits.length > 16) digits = digits.substring(0, 16);
+    StringBuffer formatted = StringBuffer();
+    for (int i = 0; i < digits.length; i++) {
+      if (i > 0 && i % 4 == 0) formatted.write(' ');
+      formatted.write(digits[i]);
+    }
+    _cardNumberController.value = TextEditingValue(
+      text: formatted.toString(),
+      selection: TextSelection.collapsed(offset: formatted.length),
+    );
+  }
+
+  void _formatExpiry(String value) {
+    String digits = value.replaceAll(RegExp(r'\D'), '');
+    if (digits.length > 4) digits = digits.substring(0, 4);
+    String formatted = digits;
+    if (digits.length >= 2) {
+      formatted = '${digits.substring(0, 2)}/${digits.substring(2)}';
+    }
+    _expiryController.value = TextEditingValue(
+      text: formatted,
+      selection: TextSelection.collapsed(offset: formatted.length),
+    );
+  }
+
+  Future<void> _saveCard() async {
+    if (_formKey.currentState!.validate()) {
+      final card = CardModel(
+        cardNumber: _cardNumberController.text.replaceAll(' ', ''),
+        cardHolder: _cardHolderController.text,
+        expiryDate: _expiryController.text,
+        cardType: _selectedType,
+      );
+      
+      await SettingsService().addCard(card);
+      if (mounted) Navigator.pop(context, true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _cardNumberController.dispose();
+    _cardHolderController.dispose();
+    _expiryController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('Добавить карту', style: Theme.of(context).textTheme.headlineSmall),
+                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(context)),
+                ],
+              ),
+              const SizedBox(height: 24),
+              DropdownButtonFormField<String>(
+                value: _selectedType,
+                decoration: const InputDecoration(labelText: 'Тип карты', border: OutlineInputBorder()),
+                items: _cardTypes.map((type) => DropdownMenuItem(value: type, child: Text(type))).toList(),
+                onChanged: (value) => setState(() => _selectedType = value!),
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _cardNumberController,
+                decoration: const InputDecoration(labelText: 'Номер карты', border: OutlineInputBorder()),
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                onChanged: _formatCardNumber,
+                validator: (value) {
+                  if (value == null || value.isEmpty) return 'Введите номер карты';
+                  if (value.replaceAll(' ', '').length != 16) return 'Номер должен содержать 16 цифр';
+                  return null;
+                },
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _cardHolderController,
+                decoration: const InputDecoration(labelText: 'Имя владельца', border: OutlineInputBorder()),
+                textCapitalization: TextCapitalization.characters,
+                validator: (value) => value == null || value.isEmpty ? 'Введите имя' : null,
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _expiryController,
+                decoration: const InputDecoration(labelText: 'Срок действия (MM/YY)', border: OutlineInputBorder()),
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                onChanged: _formatExpiry,
+                validator: (value) {
+                  if (value == null || value.isEmpty) return 'Введите срок';
+                  if (!value.contains('/')) return 'Формат: MM/YY';
+                  return null;
+                },
+              ),
+              const SizedBox(height: 24),
+              ElevatedButton.icon(
+                onPressed: _saveCard,
+                icon: const Icon(Icons.save),
+                label: const Text('Сохранить'),
+                style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 16)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+================================================================================
+// Файл: lib/widgets/card_item.dart
+================================================================================
+
+import 'package:flutter/material.dart';
+import '../models/card_model.dart';
+
+class CardItem extends StatefulWidget {
+  final CardModel card;
+  final bool showFullNumber;
+  final VoidCallback onCopyNumber;
+  final VoidCallback onCopyExpiry;
+
+  const CardItem({
+    super.key,
+    required this.card,
+    required this.showFullNumber,
+    required this.onCopyNumber,
+    required this.onCopyExpiry,
+  });
+
+  @override
+  State<CardItem> createState() => _CardItemState();
+}
+
+class _CardItemState extends State<CardItem> {
+  bool _showFullNumber = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _showFullNumber = widget.showFullNumber;
+  }
+
+  @override
+  void didUpdateWidget(CardItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.showFullNumber != widget.showFullNumber) {
+      setState(() {
+        _showFullNumber = widget.showFullNumber;
+      });
+    }
+  }
+
+  Color _getCardColor(String type) {
+    switch (type.toLowerCase()) {
+      case 'visa': return const Color(0xFF1A237E);
+      case 'mastercard': return const Color(0xFFB71C1C);
+      case 'mir': return const Color(0xFF1B5E20);
+      default: return const Color(0xFF37474F);
+    }
+  }
+
+  IconData _getCardIcon(String type) {
+    switch (type.toLowerCase()) {
+      case 'visa': return Icons.payment;
+      case 'mastercard': return Icons.credit_card;
+      case 'mir': return Icons.account_balance;
+      default: return Icons.credit_card;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cardColor = _getCardColor(widget.card.cardType);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [cardColor, cardColor.withOpacity(0.7)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(
+            color: cardColor.withOpacity(0.3),
+            blurRadius: 12,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () {
+            setState(() {
+              _showFullNumber = !_showFullNumber;
+            });
+          },
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(_getCardIcon(widget.card.cardType), color: Colors.white, size: 28),
+                        const SizedBox(width: 8),
+                        Text(
+                          widget.card.cardType.toUpperCase(),
+                          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                    IconButton(
+                      icon: Icon(_showFullNumber ? Icons.visibility_off : Icons.visibility, color: Colors.white, size: 20),
+                      onPressed: () {
+                        setState(() {
+                          _showFullNumber = !_showFullNumber;
+                        });
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
+                Text(
+                  _showFullNumber ? widget.card.cardNumber : widget.card.maskedNumber,
+                  style: const TextStyle(color: Colors.white, fontSize: 20, letterSpacing: 2, fontFamily: 'monospace'),
+                ),
+                const SizedBox(height: 20),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('ВЛАДЕЛЕЦ', style: TextStyle(color: Colors.white70, fontSize: 10)),
+                          const SizedBox(height: 4),
+                          Text(
+                            widget.card.cardHolder.toUpperCase(),
+                            style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w500),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        const Text('СРОК ДЕЙСТВИЯ', style: TextStyle(color: Colors.white70, fontSize: 10)),
+                        const SizedBox(height: 4),
+                        Text(
+                          widget.card.expiryDate,
+                          style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w500),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    _buildCopyButton(icon: Icons.copy, label: 'Номер', onTap: widget.onCopyNumber),
+                    _buildCopyButton(icon: Icons.calendar_today, label: 'Срок', onTap: widget.onCopyExpiry),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCopyButton({required IconData icon, required String label, required VoidCallback onTap}) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(color: Colors.white.withOpacity(0.2), borderRadius: BorderRadius.circular(8)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: Colors.white, size: 16),
+            const SizedBox(width: 4),
+            Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500)),
+          ],
+        ),
+      ),
+    );
+  }
+}
